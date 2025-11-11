@@ -1,0 +1,3 @@
+chroma_db/ 
+customer-support-llm-chatbot-training-dataset/ 
+*.sqlite3 
