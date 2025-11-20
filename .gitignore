@@ -1,3 +1,32 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Virtual environments
+.venv/
+venv/
+VENV/
+env/
+
+# Environment variables
+.env
+.env.*
+
+# Build & packaging
+*.egg-info/
+dist/
+build/
+
+# Editors & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Project data/artifacts
+chroma_db/
+
 chroma_db/ 
 customer-support-llm-chatbot-training-dataset/ 
 *.sqlite3 

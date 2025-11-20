@@ -1,6 +1,10 @@
 """Core configuration for GenAi Project."""
 import os
 from typing import Optional
+from dotenv import load_dotenv
+
+# Load environment variables from .env file
+load_dotenv()
 
 # Environment variables with defaults
 DEBUG = os.getenv("DEBUG", "false").lower() == "true"
@@ -11,6 +15,11 @@ PROJECT_VERSION = "0.1.0"
 # API settings
 API_HOST = os.getenv("API_HOST", "127.0.0.1")
 API_PORT = int(os.getenv("API_PORT", "8000"))
+
+# Gemini API settings
+GEMINI_API_KEY: Optional[str] = os.getenv("GEMINI_API_KEY", None)
+# Latest Flash model as of November 2025: gemini-2.5-flash (or gemini-1.5-flash as fallback)
+GEMINI_MODEL_NAME: str = os.getenv("GEMINI_MODEL_NAME", "gemini-2.5-flash")
 
 # Optional: LLM and embedding model settings
 LLM_MODEL_NAME: Optional[str] = os.getenv("LLM_MODEL_NAME", None)

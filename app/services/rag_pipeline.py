@@ -3,35 +3,27 @@
 This provides an async `answer(query)` method that:
 1. Retrieves relevant documents from ChromaDB vector store
 2. Assembles context from top results
-3. Uses an LLM to generate a conversational response
+3. Uses Google Gemini Flash LLM to generate a conversational response
 """
 import asyncio
 import logging
 from typing import Dict, List, Any, Optional
-import os
 
 from app.services.vector_store import VectorStore
-try:
-    # langchain_community provides community LLM wrappers
-    from langchain_community.llms import HuggingFacePipeline
-except Exception:
-    HuggingFacePipeline = None
-
-# PromptTemplate location changed across langchain versions - try both
-try:
-    from langchain.prompts import PromptTemplate
-except Exception:
-    try:
-        from langchain.prompts.prompt import PromptTemplate
-    except Exception:
-        PromptTemplate = None
+from app.core.config import GEMINI_API_KEY, GEMINI_MODEL_NAME
 
 try:
-    from langchain.chains import LLMChain
-except Exception:
-    LLMChain = None
+    import google.generativeai as genai
+    GEMINI_AVAILABLE = True
+except ImportError:
+    GEMINI_AVAILABLE = False
+    logger = logging.getLogger(__name__)
+    logger.warning("google-generativeai not installed. Install with: pip install google-generativeai")
 
-logger = logging.getLogger(__name__)
+if not GEMINI_AVAILABLE:
+    logger = logging.getLogger(__name__)
+else:
+    logger = logging.getLogger(__name__)
 
 
 class RAGPipeline:
@@ -54,7 +46,7 @@ class RAGPipeline:
         """
         self.top_k = top_k
         self.confidence_threshold = confidence_threshold
-        self.use_llm = False  # Disable LLM - use direct RAG answers only
+        self.use_llm = use_llm  # Enable/disable LLM based on parameter
         
         # Initialize vector store
         logger.info("Initializing RAG pipeline with vector store...")
@@ -63,10 +55,8 @@ class RAGPipeline:
             persist_directory=persist_directory
         )
         
-        # Initialize LLM and prompt chain if enabled
-        self.llm = None
-        self.llm_chain = None
-        self.transformer_pipeline = None
+        # Initialize Gemini LLM if enabled
+        self.gemini_model = None
         self.conversation_history = []  # Store conversation context
         if self.use_llm:
             self._init_llm()
@@ -77,85 +67,37 @@ class RAGPipeline:
         self._ready = True
 
     def _init_llm(self):
-        """Initialize the LLM for response generation using LangChain."""
+        """Initialize Google Gemini Flash LLM for response generation."""
+        if not GEMINI_AVAILABLE:
+            logger.error("google-generativeai package not installed. Install with: pip install google-generativeai")
+            self.use_llm = False
+            return
+        
+        if not GEMINI_API_KEY:
+            logger.error("GEMINI_API_KEY not found in environment variables. Please set it in your .env file.")
+            logger.error("Get your API key from: https://ai.google.dev/")
+            self.use_llm = False
+            return
+        
         try:
-            logger.info("Initializing local Hugging Face LLM with LangChain...")
-            from transformers import pipeline, AutoTokenizer, AutoModelForCausalLM
+            logger.info(f"Initializing Google Gemini Flash LLM (model: {GEMINI_MODEL_NAME})...")
             
-            # Set cache directory to E: drive
-            cache_dir = "E:/huggingface_models"
-            os.makedirs(cache_dir, exist_ok=True)
-            os.environ['TRANSFORMERS_CACHE'] = cache_dir
-            os.environ['HF_HOME'] = cache_dir
+            # Configure Gemini API
+            genai.configure(api_key=GEMINI_API_KEY)
             
-            logger.info(f"Using model cache directory: {cache_dir}")
+            # Initialize the model
+            self.gemini_model = genai.GenerativeModel(GEMINI_MODEL_NAME)
             
-            # Use DistilGPT-2 - much smaller model (~350MB vs 3GB)
-            model_name = "distilgpt2"
-            logger.info(f"Loading model: {model_name}")
-            
-            hf_pipeline = pipeline(
-                "text-generation",
-                model=model_name,
-                device=-1,  # CPU
-                model_kwargs={"cache_dir": cache_dir},
-                max_new_tokens=64,  # Reduced from 128
-                do_sample=True,
-                temperature=0.3,  # More focused
-                top_p=0.7,  # More focused
-                repetition_penalty=1.2,  # Prevent repetition
-                pad_token_id=50256  # Set pad token for DistilGPT-2
-            )
-            
-            # If LangChain's HuggingFacePipeline is available, wrap it; otherwise
-            # keep the raw transformers pipeline as a fallback.
-            if HuggingFacePipeline is not None and PromptTemplate is not None and LLMChain is not None:
-                # Wrap with LangChain's HuggingFacePipeline
-                self.llm = HuggingFacePipeline(pipeline=hf_pipeline)
-            else:
-                logger.info("LangChain wrappers not available - using transformers pipeline directly")
-                self.transformer_pipeline = hf_pipeline
-
-            # Create prompt template
-            prompt_template = """You are a friendly customer support assistant. Help the customer using the context below.
-
-Context:
-{context}
-
-Previous conversation:
-{conversation_history}
-
-Customer: {question}
-
-Instructions:
-- Be warm, helpful, and conversational
-- Give clear, direct answers (1-2 sentences)
-- If they need to cancel/refund/change orders, say "I'll need to connect you with our customer service team for that. Please contact our helpline."
-- Use the context to answer information questions
-- Be natural and friendly
-
-Response:"""
-            
-            # If LangChain is available, build the chain
-            if PromptTemplate is not None and LLMChain is not None and self.llm is not None:
-                prompt = PromptTemplate(
-                    template=prompt_template,
-                    input_variables=["context", "question", "conversation_history"]
-                )
-                # Create LLM chain
-                self.llm_chain = LLMChain(llm=self.llm, prompt=prompt)
-                logger.info("LangChain pipeline initialized successfully (DistilGPT-2)")
-            else:
-                logger.info("Initialized transformers pipeline fallback (DistilGPT-2)")
+            logger.info(f"Gemini LLM initialized successfully ({GEMINI_MODEL_NAME})")
             
         except Exception as e:
-            logger.warning(f"Failed to initialize LLM: {e}. Falling back to raw context.")
+            logger.error(f"Failed to initialize Gemini LLM: {e}. Falling back to raw context.")
+            logger.error("Make sure GEMINI_API_KEY is valid and you have internet connection.")
             self.use_llm = False
-            self.llm = None
-            self.llm_chain = None
+            self.gemini_model = None
 
     async def _generate_with_llm(self, query: str, context: str) -> str:
-        """Generate a response using the LLM via LangChain.
+        """Generate a response using Google Gemini Flash LLM.
         
         Args:
             query: User question
@@ -164,110 +106,86 @@ Response:"""
         Returns:
             Generated answer
         """
+        if not self.gemini_model:
+            logger.error("Gemini model not initialized. Falling back to raw context.")
+            return self._fallback_response(query, context)
+        
         # Format conversation history
         conversation_text = ""
         if self.conversation_history:
-            conversation_text = "\n".join([
+            conversation_text = "\n\n".join([
                 f"User: {item['user']}\nAssistant: {item['assistant']}"
-                for item in self.conversation_history[-3:]  # Last 3 exchanges
+                for item in self.conversation_history[-5:]  # Last 5 exchanges for better context
             ])
         else:
             conversation_text = "No previous conversation"
-            
-        # Prefer LangChain chain if available
-        if self.llm_chain is not None:
-            try:
-                logger.info("Using LangChain LLMChain for generation")
-                result = await asyncio.to_thread(
-                    self.llm_chain.run,
-                    context=context,
-                    question=query,
-                    conversation_history=conversation_text
-                )
-                answer = result.strip()
-                logger.info(f"LLM generated response: {answer[:100]}...")
-                return answer if answer else context
-            except Exception as e:
-                logger.error(f"LLM chain generation failed: {e}")
+        
+        # Build the prompt for Gemini
+        prompt = f"""You are a friendly and helpful customer support assistant. Use the provided context to answer the customer's question.
 
-        # Fallback to raw transformers pipeline if available
-        if self.transformer_pipeline is not None:
-            try:
-                logger.info("Using transformers pipeline for generation")
-                
-                # Format conversation history for transformer pipeline
-                conversation_text = ""
-                if self.conversation_history:
-                    conversation_text = "\n".join([
-                        f"User: {item['user']}\nAssistant: {item['assistant']}"
-                        for item in self.conversation_history[-2:]  # Last 2 exchanges only
-                    ])
-                
-                prompt = f"""Help this customer with their question.
+Context from knowledge base:
+{context}
 
-Context: {context[:300]}  
+Previous conversation:
+{conversation_text}
 
-{f"Previous chat: {conversation_text}" if conversation_text else ""}
+Customer question: {query}
 
-Customer: {query}
-
-Rules:
-- Be friendly and helpful
-- 2-5 sentences only
-- For Questions Where Customer Service Officer , say "Please contact our helpline for assistance with that."
-- For questions, use the context to help
+Instructions:
+- Be warm, helpful, and conversational
+- Provide clear, accurate answers based on the context provided
+- If the context doesn't contain enough information, politely say so
+- If they need to cancel/refund/change orders, say "I'll need to connect you with our customer service team for that. Please contact our helpline."
+- Keep responses concise but complete (2-4 sentences typically)
+- Be natural and friendly
+- Reference the conversation history if relevant
 
 Response:"""
-                
-                result = await asyncio.to_thread(
-                    self.transformer_pipeline,
-                    prompt,
-                    max_new_tokens=64,  # Reduced to prevent repetition
-                    do_sample=True,
-                    temperature=0.3,  # More focused
-                    top_p=0.7,  # More focused
-                    repetition_penalty=1.2,  # Prevent repetition
-                    pad_token_id=50256,
-                    eos_token_id=50256
-                )
-                generated = result[0].get('generated_text') or result[0].get('text') or ''
-                # Remove prompt echo if present
-                if generated.startswith(prompt):
-                    generated = generated[len(prompt):]
-                answer = generated.strip()
-                
-                # Stop at first complete sentence to avoid repetition
-                if '. ' in answer:
-                    answer = answer.split('. ')[0] + '.'
-                elif '!' in answer:
-                    answer = answer.split('!')[0] + '!'
-                elif '?' in answer:
-                    answer = answer.split('?')[0] + '?'
-                
-                logger.info(f"Transformers generated response: {answer[:100]}...")
-                return answer if answer else context
-            except Exception as e:
-                logger.error(f"Transformers generation failed: {e}")
-
-        # Final fallback - provide polite responses even without LLM
+        
+        try:
+            logger.info("Generating response with Gemini Flash...")
+            
+            # Generate response asynchronously
+            response = await asyncio.to_thread(
+                self.gemini_model.generate_content,
+                prompt,
+                generation_config={
+                    "temperature": 0.7,
+                    "top_p": 0.9,
+                    "top_k": 40,
+                    "max_output_tokens": 512,
+                }
+            )
+            
+            # Extract the text from response
+            answer = response.text.strip() if response.text else ""
+            
+            if not answer:
+                logger.warning("Gemini returned empty response, using fallback")
+                return self._fallback_response(query, context)
+            
+            logger.info(f"Gemini generated response: {answer[:100]}...")
+            return answer
+            
+        except Exception as e:
+            logger.error(f"Gemini API call failed: {e}")
+            logger.info("Falling back to context-based response")
+            return self._fallback_response(query, context)
+    
+    def _fallback_response(self, query: str, context: str) -> str:
+        """Fallback response when LLM is unavailable."""
         query_lower = query.lower()
         if any(word in query_lower for word in ['cancel', 'refund', 'update', 'track', 'my order', 'my purchase']):
-            logger.info("Providing hardcoded action redirect response")
             return ("Sorry, I cannot perform actions like canceling or updating orders directly. "
                    "Please contact our customer service helpline who can assist you with your request immediately.")
         
-        # For information requests, make the context conversational and polite
-        logger.info("Providing polite conversational response from context")
-        if len(context) > 200:
-            clean_context = context[:200] + "..."
+        # For information requests, make the context conversational
+        if len(context) > 300:
+            clean_context = context[:300] + "..."
         else:
             clean_context = context
             
-        # Make it conversational
-        if "http" in clean_context.lower() or "contact" in clean_context.lower():
-            return f"Based on our support information: {clean_context} Feel free to reach out if you need any additional assistance!"
-        else:
-            return f"Here's what I found: {clean_context} Let me know if you need any clarification!"
+        return f"Based on our support information: {clean_context} Feel free to reach out if you need any additional assistance!"
 
     async def answer(self, query: str) -> str:
         """Answer a user query using retrieval from vector store and LLM generation.
@@ -311,25 +229,52 @@ Response:"""
             
             return f"I found some information that might help: {raw_answer} However, I'm not completely certain this fully answers your question. Feel free to contact our support team if you need more specific assistance!"
         
-        # Extract context from top results and return direct RAG answer
-        best_doc = results['documents'][0]
+        # Extract context from top results
+        # Combine top results for better context
+        context_parts = []
+        for doc in results['documents'][:min(3, len(results['documents']))]:  # Use top 3 for context
+            if "Answer:" in doc:
+                clean_doc = doc.split("Answer:", 1)[1].strip()
+            else:
+                clean_doc = doc.strip()
+            clean_doc = clean_doc.replace("{{", "").replace("}}", "")
+            context_parts.append(clean_doc)
         
-        # Extract clean answer from the best match
-        if "Answer:" in best_doc:
-            answer = best_doc.split("Answer:", 1)[1].strip()
+        context = "\n\n".join(context_parts)
+        
+        # Use LLM to generate response if enabled, otherwise return raw context
+        if self.use_llm and self.gemini_model is not None:
+            logger.info("Using Gemini LLM to generate response from retrieved context")
+            answer = await self._generate_with_llm(query, context)
+            
+            # Update conversation history
+            self.conversation_history.append({
+                'user': query,
+                'assistant': answer
+            })
+            # Keep only last 10 exchanges to avoid memory issues
+            if len(self.conversation_history) > 10:
+                self.conversation_history = self.conversation_history[-10:]
         else:
-            answer = best_doc.strip()
-        
-        # Clean up the answer - remove any formatting artifacts
-        answer = answer.replace("{{", "").replace("}}", "")
-        
-        # For action requests, provide a simple redirect message
-        query_lower = query.lower()
-        if any(word in query_lower for word in ['cancel', 'refund', 'update', 'track', 'my order', 'my purchase']):
-            answer = "Sorry, please contact our customer service helpline for assistance with that."
+            # Fallback to direct RAG answer
+            best_doc = results['documents'][0]
+            if "Answer:" in best_doc:
+                answer = best_doc.split("Answer:", 1)[1].strip()
+            else:
+                answer = best_doc.strip()
+            
+            # Clean up the answer - remove any formatting artifacts
+            answer = answer.replace("{{", "").replace("}}", "")
+            
+            # For action requests, provide a simple redirect message
+            query_lower = query.lower()
+            if any(word in query_lower for word in ['cancel', 'refund', 'update', 'track', 'my order', 'my purchase']):
+                answer = "Sorry, please contact our customer service helpline for assistance with that."
+            
+            logger.info(f"Returning direct RAG answer (LLM disabled)")
         
         metadata = results['metadatas'][0]
-        logger.info(f"Returning direct RAG answer from category: {metadata.get('category', 'unknown')}")
+        logger.info(f"Answer generated from category: {metadata.get('category', 'unknown')}")
         
         return answer
     
@@ -370,16 +315,43 @@ Response:"""
         # Use the best distance (index 0) to estimate confidence
         best_distance = results['distances'][0] if results['distances'] else 1.0
 
-        # Always return the top document text as the primary RAG answer (no LLM summarization)
-        if "Answer:" in results['documents'][0]:
-            top_text = results['documents'][0].split("Answer:", 1)[1].strip()
+        # Combine top results for context
+        context_parts = []
+        for doc in results['documents'][:min(3, len(results['documents']))]:  # Use top 3 for context
+            if "Answer:" in doc:
+                clean_doc = doc.split("Answer:", 1)[1].strip()
+            else:
+                clean_doc = doc.strip()
+            clean_doc = clean_doc.replace("{{", "").replace("}}", "")
+            context_parts.append(clean_doc)
+        
+        context = "\n\n".join(context_parts)
+
+        # Use LLM to generate response if enabled, otherwise return raw context
+        llm_used = False
+        if self.use_llm and self.gemini_model is not None:
+            logger.info("Using Gemini LLM to generate response from retrieved context")
+            answer = await self._generate_with_llm(query, context)
+            llm_used = True
+            
+            # Update conversation history
+            self.conversation_history.append({
+                'user': query,
+                'assistant': answer
+            })
+            # Keep only last 10 exchanges to avoid memory issues
+            if len(self.conversation_history) > 10:
+                self.conversation_history = self.conversation_history[-10:]
         else:
-            top_text = results['documents'][0].strip()
-
-        # Clean placeholders if present
-        top_text = top_text.replace("{{", "").replace("}}", "")
-
-        answer = top_text
+            # Fallback to direct RAG answer
+            if "Answer:" in results['documents'][0]:
+                answer = results['documents'][0].split("Answer:", 1)[1].strip()
+            else:
+                answer = results['documents'][0].strip()
+            
+            # Clean placeholders if present
+            answer = answer.replace("{{", "").replace("}}", "")
+            logger.info("Returning direct RAG answer (LLM disabled)")
 
         # Convert distance to a simple confidence-like score (0-1)
         confidence = max(0.0, 1.0 - (best_distance / 2.0))
@@ -404,7 +376,7 @@ Response:"""
             "answer": answer,
             "retrieved": retrieved_list,
             "confidence": round(confidence, 4),
-            "llm_used": False
+            "llm_used": llm_used
         }
 
 
